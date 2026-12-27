@@ -2,6 +2,8 @@
 
 Multi-project task runner with CLI and watch modes. Reads ATS tasks, creates suffixed copies for execution, runs Claude Code against target repos, and opens PRs. The original task is never modified.
 
+See the [introduction](doc/INTRO.md) for why each attempt gets its own task and branch.
+
 ## Modes
 
 ### CLI Mode
@@ -137,6 +139,23 @@ Sends notifications for:
 - Task picked up (each run)
 - PR opened (each run)
 - Failures (each run)
+
+## Error Codes
+
+When an attempt fails after the runner claims its copy, the runner includes a
+code such as `[ERR_GIT_FAILED]` in the ATS failure reason and any failure
+notification. Fetch and claim errors appear in the logs. The runner leaves
+unclaimed tasks alone.
+
+| Code | Meaning |
+|------|---------|
+| `ERR_TASK_NOT_FOUND` | Could not fetch or find the task in ATS |
+| `ERR_CLAIM_FAILED` | Failed to claim the run task lease |
+| `ERR_CLAUDE_TIMEOUT` | Claude Code timed out or exited with a non-zero code |
+| `ERR_GIT_FAILED` | Git operation failed during setup, status, commit or push |
+| `ERR_PR_FAILED` | `gh pr create` failed or returned no URL |
+
+Errors that don't match a known code are reported as `ERR_UNKNOWN`.
 
 ## Original Task Policy
 
