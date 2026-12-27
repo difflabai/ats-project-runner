@@ -1,6 +1,8 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { parseJsonObjects, parseHumanReadable, trimBuffer } from '../lib/watch-parser.js';
+import { PassThrough } from 'node:stream';
+import { once } from 'node:events';
+import { parseJsonObjects, parseHumanReadable, parseWatchOutput, readWatchEvents, trimBuffer } from '../lib/watch-parser.js';
 
 // ─── parseJsonObjects ────────────────────────────────────────────────
 
@@ -80,8 +82,6 @@ describe('parseJsonObjects', () => {
     const buffer = 'just some plain text with no json';
     const { events, remaining } = parseJsonObjects(buffer);
     assert.equal(events.length, 0);
-    // No braces found, so the full buffer is returned as remaining
-    // (the caller — index.js — falls through to the human-readable parser)
     assert.equal(remaining, buffer);
   });
 
@@ -242,7 +242,7 @@ describe('trimBuffer', () => {
     assert.equal(trimBuffer(buffer, 10000), buffer);
   });
 
-  it('trims to last opening brace when over max length', () => {
+  it('keeps the JSON fragment after a long text prefix', () => {
     const prefix = 'x'.repeat(9990);
     const jsonPart = '{"task_id":1}';
     const buffer = prefix + jsonPart;
@@ -256,7 +256,6 @@ describe('trimBuffer', () => {
   });
 
   it('handles buffer with brace only at position 0 over limit', () => {
-    // lastIndexOf('{') returns 0, which is not > 0, so buffer clears
     const buffer = '{' + 'x'.repeat(10000);
     assert.equal(trimBuffer(buffer, 10000), '');
   });
@@ -267,65 +266,105 @@ describe('trimBuffer', () => {
   });
 });
 
-// ─── Integration: JSON then fallback ─────────────────────────────────
-
-describe('integration: JSON-first with human-readable fallback', () => {
-
-  it('JSON parser handles JSON output, no need for fallback', () => {
-    const buffer = '{"task_id":42,"event":"task.created","title":"Fix it"}';
-    const json = parseJsonObjects(buffer);
-    assert.equal(json.events.length, 1);
-    // No need to call parseHumanReadable
-  });
-
-  it('JSON parser returns nothing for text, fallback picks it up', () => {
-    const buffer = '[10:55:42 AM] task.created\n  Task #42: Fix it\n';
-    const json = parseJsonObjects(buffer);
-    assert.equal(json.events.length, 0);
-    // Fallback
-    const text = parseHumanReadable(buffer);
-    assert.equal(text.events.length, 1);
-    assert.equal(text.events[0].task_id, 42);
-  });
-
-  it('mixed buffer: JSON object followed by human-readable text', () => {
-    const buffer = '{"task_id":1,"event":"task.created"}\n[11:00:00 AM] task.created\n  Task #2: Second\n';
-    const json = parseJsonObjects(buffer);
-    assert.equal(json.events.length, 1);
-    assert.equal(json.events[0].task_id, 1);
-    // Since JSON was found, fallback should not be needed, but remaining has the text
-    // In the real code, fallback only runs if foundJson is false
-  });
-
-  it('simulates the full buffer processing pipeline', () => {
-    // Simulate what index.js does: try JSON first, fallback if no JSON found
-    function processBuffer(buffer) {
-      const jsonResult = parseJsonObjects(buffer);
-      if (jsonResult.events.length > 0) {
-        return { events: jsonResult.events, remaining: jsonResult.remaining, source: 'json' };
-      }
-      // No JSON found, try human-readable fallback
-      const textResult = parseHumanReadable(buffer);
-      if (textResult.events.length > 0) {
-        return { events: textResult.events, remaining: textResult.remaining, source: 'text' };
-      }
-      return { events: [], remaining: buffer, source: 'none' };
+describe('watch output', () => {
+  function parseChunks(chunks) {
+    let buffer = '';
+    const received = [];
+    for (const chunk of chunks) {
+      const result = parseWatchOutput(buffer + chunk);
+      received.push(...result.events);
+      buffer = result.remaining;
     }
+    return received;
+  }
 
-    // JSON input
-    const r1 = processBuffer('{"task_id":10,"event":"task.created"}');
-    assert.equal(r1.source, 'json');
-    assert.equal(r1.events[0].task_id, 10);
+  it('processes a JSON event immediately, even without a newline', () => {
+    assert.deepEqual(parseChunks(['{"task_id":42,"event":"task.created"}']), [
+      { task_id: 42, event: 'task.created' },
+    ]);
+  });
 
-    // Human-readable input
-    const r2 = processBuffer('[12:00:00 PM] task.created\n  Task #20: Do stuff\n');
-    assert.equal(r2.source, 'text');
-    assert.equal(r2.events[0].task_id, 20);
+  it('uses the text fallback for older versions of the ATS CLI', () => {
+    assert.deepEqual(parseChunks(['[10:55:42 AM] task.created\n  Task #42: Fix it\n']), [
+      { task_id: 42, event: 'task.created', title: 'Fix it' },
+    ]);
+  });
 
-    // Garbage input
-    const r3 = processBuffer('Connected to ATS server...\nWaiting for events.\n');
-    assert.equal(r3.source, 'none');
-    assert.equal(r3.events.length, 0);
+  it('keeps JSON and legacy text events in order within a chunk', () => {
+    const input = [
+      '[11:00:00 AM] task.created',
+      '  Task #1: First',
+      '{"task_id":2}',
+      'task.created Task #3: Third',
+      '{"task_id":4}',
+      'task.created Task #5: Fifth',
+      '',
+    ].join('\n');
+    assert.deepEqual(parseChunks([input]).map(e => e.task_id), [1, 2, 3, 4, 5]);
+  });
+
+  it('ignores startup noise, invalid objects and non-created text events', () => {
+    const input = 'Connected\n{not JSON}\ntask.updated\nTask #23: Updated\n';
+    assert.deepEqual(parseChunks([input]), []);
+  });
+
+  it('preserves adjacent compact text events and waits for a complete title', () => {
+    const first = parseWatchOutput('task.created Task #1: First\ntask.created Task #2: Sec');
+    assert.deepEqual(first.events.map(e => e.title), ['First']);
+    const second = parseWatchOutput(first.remaining + 'ond\ntask.created Task #3: Third\n');
+    assert.deepEqual(second.events.map(e => e.title), ['Second', 'Third']);
+  });
+
+  it('keeps braces, escaped quotes and backslashes in titles at every split point', () => {
+    const events = [
+      { task_id: 1, title: 'Unclosed { and "quote"', payload: { note: 'end }' } },
+      { task_id: 2, title: 'Unopened } with slash \\ and a quote "' },
+      { task_id: 3, title: 'Ends in a backslash \\' },
+      { task_id: 4, title: 'task.created Task #99: this is title text }' },
+      { task_id: 5, title: 'Next event' },
+    ];
+    const input = events.map(e => JSON.stringify(e)).join('');
+    for (let i = 1; i < input.length; i++) {
+      assert.deepEqual(parseChunks([input.slice(0, i), input.slice(i)]), events, 'split at ' + i);
+    }
+    assert.deepEqual(parseChunks([...input]), events);
+  });
+
+  it('preserves JSON-looking titles and unpaired braces in the text fallback', () => {
+    const input = [
+      '[11:00:00 AM] task.created',
+      '  Task #1: Fix {brace} handling',
+      'task.created Task #2: Literal {"task_id": 99}',
+      'task.created Task #3: Unmatched {',
+      '{"task_id":4,"title":"Next event"}',
+      '',
+    ].join('\r\n');
+    const tasks = parseChunks([...input]);
+    assert.deepEqual(tasks.map(e => e.task_id), [1, 2, 3, 4]);
+    assert.deepEqual(tasks.map(e => e.title), [
+      'Fix {brace} handling', 'Literal {"task_id": 99}', 'Unmatched {', 'Next event',
+    ]);
+  });
+
+  it('retains pretty-printed JSON across multiple chunks', () => {
+    const task = { task_id: 1, title: '}\\', payload: { note: 'quote " and unmatched {' } };
+    assert.deepEqual(parseChunks([...JSON.stringify(task, null, 2)]), [task]);
+  });
+
+  it('does not emit a text event embedded in incomplete JSON', () => {
+    const input = '{"event":"task.created","title":"task.created Task #9: text }","task_id":1}';
+    assert.deepEqual(parseChunks([...input]), [JSON.parse(input)]);
+  });
+
+  it('decodes UTF-8 across byte boundaries and flushes the final text line', async () => {
+    const stream = new PassThrough();
+    const tasks = [];
+    readWatchEvents(stream, task => tasks.push(task));
+    const input = '{"task_id":1,"title":"café }"}\ntask.created Task #2: 🧩';
+    for (const byte of Buffer.from(input)) stream.write(Buffer.of(byte));
+    stream.end();
+    await once(stream, 'end');
+    assert.deepEqual(tasks.map(e => e.title), ['café }', '🧩']);
   });
 });
 
