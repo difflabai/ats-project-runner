@@ -2,6 +2,8 @@
 
 Multi-project task runner with CLI and watch modes. Reads ATS tasks, creates suffixed copies for execution, runs Claude Code against target repos, and opens PRs. The original task is never modified.
 
+See the [introduction](doc/INTRO.md) for why each attempt gets its own task and branch.
+
 ## Modes
 
 ### CLI Mode
