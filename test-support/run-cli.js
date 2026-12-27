@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { chmodSync, copyFileSync, cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, cpSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -11,15 +11,13 @@ export function cliFixture(t, { env = {}, projects, claude = true } = {}) {
   for (const file of ['package.json', 'index.js']) {
     copyFileSync(new URL(file, source), join(root, file));
   }
-  const lib = new URL('lib/', source);
-  if (existsSync(lib)) cpSync(lib, join(root, 'lib'), { recursive: true });
+  cpSync(new URL('lib/', source), join(root, 'lib'), { recursive: true });
 
   writeFileSync(join(root, 'calls'), '');
   const commands = ['ats', 'git', 'gh'];
   if (claude) commands.push('claude');
   for (const command of commands) {
-    copyFileSync(new URL('./mock-command.sh', import.meta.url), join(root, command));
-    chmodSync(join(root, command), 0o755);
+    symlinkSync(new URL('./mock-command.sh', import.meta.url), join(root, command));
   }
 
   writeFileSync(join(root, 'config.json'), JSON.stringify({
