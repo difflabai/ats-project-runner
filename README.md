@@ -142,15 +142,18 @@ Sends notifications for:
 
 ## Error Codes
 
-When a task fails, the failure reason includes a structured error code in brackets (e.g. `[ERR_GIT_FAILED] Git setup failed: ...`). These codes appear in ATS task failure reasons, log output, and Telegram notifications.
+When an attempt fails after the runner claims its copy, the runner includes a
+code such as `[ERR_GIT_FAILED]` in the ATS failure reason and any failure
+notification. Fetch and claim errors appear in the logs. The runner leaves
+unclaimed tasks alone.
 
 | Code | Meaning |
 |------|---------|
 | `ERR_TASK_NOT_FOUND` | Could not fetch or find the task in ATS |
 | `ERR_CLAIM_FAILED` | Failed to claim the run task lease |
 | `ERR_CLAUDE_TIMEOUT` | Claude Code timed out or exited with a non-zero code |
-| `ERR_GIT_FAILED` | Git operation failed (checkout, pull, branch creation, push) |
-| `ERR_PR_FAILED` | `gh pr create` failed |
+| `ERR_GIT_FAILED` | Git operation failed during setup, status, commit or push |
+| `ERR_PR_FAILED` | `gh pr create` failed or returned no URL |
 
 Errors that don't match a known code are reported as `ERR_UNKNOWN`.
 

@@ -203,8 +203,11 @@ function git(repoPath, ...args) {
 }
 
 function hasChanges(repoPath) {
-  const status = git(repoPath, 'status', '--porcelain');
-  return status.length > 0;
+  try {
+    return git(repoPath, 'status', '--porcelain').length > 0;
+  } catch (err) {
+    throw new ProjectRunnerError(`Git status failed: ${err.message}`, ERR_GIT_FAILED);
+  }
 }
 
 // === Claude Code invocation ===
@@ -287,9 +290,9 @@ async function processTask(task, project, projectName, runNumber, modeOverride, 
     log('info', 'Created run task', { runTaskId, channel: `${project.channel}:run-${runNumber}` });
     telegram(`\u{1F680} <b>Project Runner</b> started run-${runNumber} for task #${origTaskId} on <b>${projectName}</b>\nTask: ${title}`);
   } catch (err) {
-    log('error', 'Failed to create run task', { origTaskId, error: err.message });
+    log('error', 'Failed to create run task', { origTaskId, code: ERR_UNKNOWN, error: err.message });
     telegram(`\u274C <b>Failed to create run task</b> for #${origTaskId} on <b>${projectName}</b>\n${err.message}`);
-    return { success: false, error: err.message, run_number: runNumber };
+    return { success: false, code: ERR_UNKNOWN, error: err.message, run_number: runNumber };
   }
 
   // 2. Claim the run task
@@ -450,12 +453,15 @@ async function processTask(task, project, projectName, runNumber, modeOverride, 
         }).trim();
 
         prUrl = prOutput.split('\n').pop().trim();
+        if (!/^https?:\/\/\S+\/pull\/\d+\/?$/.test(prUrl)) {
+          throw new Error('gh returned no pull request URL');
+        }
         log('info', 'PR created', { runTaskId, prUrl });
         postMessage(runTaskId, `PR created: ${prUrl}`);
       } catch (err) {
-        const prErr = new ProjectRunnerError(`PR creation failed: ${err.message}`, ERR_PR_FAILED);
-        log('error', 'Failed to create PR', { runTaskId, code: prErr.code, error: prErr.message, stderr: err.stderr });
-        postMessage(runTaskId, `[${ERR_PR_FAILED}] ${prErr.message}`);
+        // Let the shared failure handler fail the copy, never complete it.
+        const detail = err.stderr?.trim() || err.message;
+        throw new ProjectRunnerError(`PR creation failed: ${detail}`, ERR_PR_FAILED);
       }
     } else {
       log('info', 'No changes to commit', { runTaskId });
@@ -487,11 +493,15 @@ async function processTask(task, project, projectName, runNumber, modeOverride, 
     return { success: true, runTaskId, prUrl, branch: branchName, outputs, run_number: runNumber, summary };
 
   } catch (err) {
-    const errorCode = (err.code && KNOWN_ERROR_CODES.has(err.code)) ? err.code : ERR_UNKNOWN;
+    const errorCode = KNOWN_ERROR_CODES.has(err.code) ? err.code : ERR_UNKNOWN;
     log('error', 'Task processing failed', { runTaskId, code: errorCode, error: err.message });
     postMessage(runTaskId, `Failed [${errorCode}]: ${err.message}`);
 
-    try { failTask(runTaskId, `[${errorCode}] ${err.message}`); } catch {}
+    try {
+      failTask(runTaskId, `[${errorCode}] ${err.message}`);
+    } catch (reportError) {
+      log('warn', 'Failed to report run failure to ATS', { runTaskId, code: errorCode, error: reportError.message });
+    }
     telegram(`\u274C <b>Failed</b> on <b>${projectName}</b> (run-${runNumber})\nTask: ${title} (#${origTaskId})\n[${errorCode}] ${err.message.slice(0, 200)}`);
 
     // Clean up: try to get back to default branch
@@ -519,7 +529,7 @@ async function runAllAttempts(task, project, projectName, attempts, modeOverride
     results.push(result);
 
     if (!result.success) {
-      log('warn', `Attempt ${attempt} failed`, { origTaskId, error: result.error });
+      log('warn', `Attempt ${attempt} failed`, { origTaskId, code: result.code, error: result.error });
     }
   }
 
