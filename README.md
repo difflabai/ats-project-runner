@@ -24,6 +24,16 @@ node index.js run <task-id> --mode oneshot
 node index.js run <task-id> --mode iterative --iterations 12
 ```
 
+### Preview and status
+
+Use `node index.js run 500 --dry-run` to inspect the selected project, branch,
+mode, iteration limit and first 500 characters of the prompt. A preview needs
+ATS access. It skips Claude, Git, run task creation and PR creation.
+
+Use `node index.js status` to see each configured project and its pending
+task count across all pages. If a channel query fails, its row shows `ERR`
+and the command exits with a nonzero status after displaying the other rows.
+
 ### Watch Mode
 
 Watches all channels defined in `config.json` via WebSocket. When a new task appears:
