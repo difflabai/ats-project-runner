@@ -6,6 +6,7 @@ import { readFileSync, existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { parseArgs } from 'node:util';
+import { readWatchEvents } from './lib/watch-parser.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const VERSION = '3.0.0';
@@ -630,9 +631,9 @@ async function watchMode() {
   telegram(`\u{1F440} <b>Project Runner</b> watch mode started\nWatching: ${baseChannels.map(c => c.channel).join(', ')}`);
 
   // Spawn one ats watch process per channel
-  const watchers = [];
+  const watchers = new Set();
 
-  for (const { name, channel, project } of baseChannels) {
+  function startWatcher(name, channel, project) {
     const watchArgs = [...ACTOR_FLAGS, 'watch', '--channel', channel, '--events', 'task.created', '-f', 'json'];
     log('info', 'Starting watcher', { channel, args: watchArgs });
 
@@ -640,53 +641,8 @@ async function watchMode() {
       stdio: ['pipe', 'pipe', 'pipe'],
     });
 
-    let buffer = '';
-
-    watcher.stdout.on('data', (chunk) => {
-      buffer += chunk.toString();
-
-      // Try to extract JSON objects from the buffer
-      // The ats watch output interleaves JSON objects with human-readable lines
-      let startIdx;
-      while ((startIdx = buffer.indexOf('{')) !== -1) {
-        // Find the matching closing brace
-        let depth = 0;
-        let endIdx = -1;
-        for (let i = startIdx; i < buffer.length; i++) {
-          if (buffer[i] === '{') depth++;
-          else if (buffer[i] === '}') {
-            depth--;
-            if (depth === 0) {
-              endIdx = i;
-              break;
-            }
-          }
-        }
-
-        if (endIdx === -1) break; // incomplete JSON, wait for more data
-
-        const jsonStr = buffer.slice(startIdx, endIdx + 1);
-        buffer = buffer.slice(endIdx + 1);
-
-        try {
-          const event = JSON.parse(jsonStr);
-          handleWatchEvent(event, name, channel, project);
-        } catch {
-          // Not valid JSON, skip
-          log('debug', 'Failed to parse watch JSON', { channel, json: jsonStr.slice(0, 200) });
-        }
-      }
-
-      // If buffer gets too large without valid JSON, trim non-JSON prefix
-      if (buffer.length > 10000) {
-        const lastBrace = buffer.lastIndexOf('{');
-        if (lastBrace > 0) {
-          buffer = buffer.slice(lastBrace);
-        } else {
-          buffer = '';
-        }
-      }
-    });
+    watchers.add(watcher);
+    readWatchEvents(watcher.stdout, event => handleWatchEvent(event, name, channel, project));
 
     watcher.stderr.on('data', (chunk) => {
       const msg = chunk.toString().trim();
@@ -694,6 +650,7 @@ async function watchMode() {
     });
 
     watcher.on('close', (code, signal) => {
+      watchers.delete(watcher);
       log('warn', 'Watcher exited', { channel, code, signal });
       if (running) {
         // Restart watcher after a brief delay
@@ -710,66 +667,16 @@ async function watchMode() {
     watcher.on('error', (err) => {
       log('error', 'Watcher spawn error', { channel, error: err.message });
     });
-
-    watchers.push({ channel, process: watcher });
   }
 
-  // Helper to restart a watcher (reuses the same logic)
-  function startWatcher(name, channel, project) {
-    const watchArgs = [...ACTOR_FLAGS, 'watch', '--channel', channel, '--events', 'task.created', '-f', 'json'];
-    const watcher = spawn(ATS_BIN, watchArgs, {
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
-
-    let buffer = '';
-
-    watcher.stdout.on('data', (chunk) => {
-      buffer += chunk.toString();
-      let startIdx;
-      while ((startIdx = buffer.indexOf('{')) !== -1) {
-        let depth = 0;
-        let endIdx = -1;
-        for (let i = startIdx; i < buffer.length; i++) {
-          if (buffer[i] === '{') depth++;
-          else if (buffer[i] === '}') {
-            depth--;
-            if (depth === 0) { endIdx = i; break; }
-          }
-        }
-        if (endIdx === -1) break;
-        const jsonStr = buffer.slice(startIdx, endIdx + 1);
-        buffer = buffer.slice(endIdx + 1);
-        try {
-          const event = JSON.parse(jsonStr);
-          handleWatchEvent(event, name, channel, project);
-        } catch {
-          log('debug', 'Failed to parse watch JSON', { channel, json: jsonStr.slice(0, 200) });
-        }
-      }
-      if (buffer.length > 10000) {
-        const lastBrace = buffer.lastIndexOf('{');
-        buffer = lastBrace > 0 ? buffer.slice(lastBrace) : '';
-      }
-    });
-
-    watcher.stderr.on('data', () => {});
-    watcher.on('close', (code, signal) => {
-      log('warn', 'Watcher exited', { channel, code, signal });
-      if (running) {
-        setTimeout(() => { if (running) startWatcher(name, channel, project); }, 5000);
-      }
-    });
-    watcher.on('error', (err) => {
-      log('error', 'Watcher spawn error', { channel, error: err.message });
-    });
-
-    watchers.push({ channel, process: watcher });
+  for (const { name, channel, project } of baseChannels) {
+    startWatcher(name, channel, project);
   }
 
   // Handle shutdown: kill all watchers
   const cleanupWatchers = () => {
-    for (const w of watchers) {
-      try { w.process.kill('SIGTERM'); } catch {}
+    for (const watcher of watchers) {
+      try { watcher.kill('SIGTERM'); } catch {}
     }
   };
   process.on('SIGTERM', cleanupWatchers);
@@ -789,12 +696,9 @@ async function watchMode() {
 
 // === Handle a watch event ===
 function handleWatchEvent(event, projectName, channel, project) {
-  const taskId = event.id || event.uuid;
-  if (!taskId) return;
-
-  // Skip if already seen
+  const taskId = event.task_id || event.id || event.uuid;
+  if (!taskId || (event.event && event.event !== 'task.created')) return;
   if (seenTaskIds.has(String(taskId))) return;
-  seenTaskIds.add(String(taskId));
 
   // Only process pending tasks
   if (event.status && event.status !== 'pending') {
@@ -802,25 +706,14 @@ function handleWatchEvent(event, projectName, channel, project) {
     return;
   }
 
-  // Skip tasks on suffixed channels (safety check — should not happen since we only watch base channels)
-  if (event.channel && event.channel.includes(':run-')) {
-    log('debug', 'Skipping suffixed channel task', { taskId, channel: event.channel });
+  // A subscription should only yield events for this project's base channel.
+  if (!channel || channel.includes(':run-') || (event.channel && event.channel !== channel)) {
+    log('debug', 'Skipping task outside the watched channel', { taskId, channel: event.channel });
     return;
   }
 
   const title = event.title || 'Untitled';
   log('info', 'Watch: new task detected', { taskId, title, channel, projectName });
-
-  // Determine attempts count
-  let attempts = project.default_attempts || 1;
-  if (event.payload) {
-    try {
-      const payload = typeof event.payload === 'string' ? JSON.parse(event.payload) : event.payload;
-      if (payload.attempts && Number.isInteger(payload.attempts) && payload.attempts > 0) {
-        attempts = payload.attempts;
-      }
-    } catch {}
-  }
 
   // Fetch full task details (the watch event might not have description)
   let fullTask;
@@ -833,6 +726,25 @@ function handleWatchEvent(event, projectName, channel, project) {
   if (!fullTask) {
     log('error', 'Task not found when fetching details', { taskId, code: ERR_TASK_NOT_FOUND });
     return;
+  }
+
+  // Text events omit the channel and status. Recheck the fetched task before queueing it.
+  if (fullTask.channel !== channel || fullTask.status !== 'pending') {
+    log('debug', 'Skipping task outside the pending queue', { taskId, channel });
+    return;
+  }
+  seenTaskIds.add(String(taskId));
+
+  // Determine attempts count
+  let attempts = project.default_attempts || 1;
+  const rawPayload = fullTask.payload ?? event.payload;
+  if (rawPayload) {
+    try {
+      const payload = typeof rawPayload === 'string' ? JSON.parse(rawPayload) : rawPayload;
+      if (payload.attempts && Number.isInteger(payload.attempts) && payload.attempts > 0) {
+        attempts = payload.attempts;
+      }
+    } catch {}
   }
 
   log('info', 'Watch: queuing task', { taskId, title, attempts, projectName });

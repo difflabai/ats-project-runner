@@ -18,9 +18,19 @@ case "$command" in
         if [ -z "$page" ]; then exit 1; fi
         printf '%s\n' "$page"
         ;;
+      watch)
+        printf '%s\n' "$WATCH_EVENTS"
+        read -r stop
+        ;;
       get)
         if [ "$FAIL" = get ]; then exit 1; fi
-        echo '{"id":42,"channel":"demo-tasks","title":"Fix typo","status":"pending"}' ;;
+        case "$2" in
+          40) echo '{"id":40,"channel":"other","status":"pending"}' ;;
+          41) echo '{"id":41,"channel":"demo-tasks","status":"completed"}' ;;
+          42) echo '{"id":42,"channel":"demo-tasks","title":"Fix typo","status":"pending"}' ;;
+          *) exit 1 ;;
+        esac
+        ;;
       create) echo '{"id":77}' ;;
       claim|complete) if [ "$FAIL" = "$1" ]; then exit 1; fi ;;
     esac
