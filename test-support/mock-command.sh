@@ -8,6 +8,16 @@ if [ "$1" = '--version' ]; then echo fixture; exit 0; fi
 case "$command" in
   ats)
     case "$1" in
+      list)
+        if [ "$3" = unavailable ]; then exit 1; fi
+        case "$9" in
+          0) page=$PAGE_0 ;;
+          50) page=$PAGE_50 ;;
+          100) page=$PAGE_100 ;;
+        esac
+        if [ -z "$page" ]; then exit 1; fi
+        printf '%s\n' "$page"
+        ;;
       get)
         if [ "$FAIL" = get ]; then exit 1; fi
         echo '{"id":42,"channel":"demo-tasks","title":"Fix typo","status":"pending"}' ;;
