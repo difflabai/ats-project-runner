@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 
 import { execFileSync, spawn } from 'node:child_process';
-import { execSync } from 'node:child_process';
 import https from 'node:https';
 import { readFileSync, existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -33,6 +32,23 @@ const ACTOR_FLAGS = ['--actor-type', 'agent', '--actor-id', 'ats-project-runner'
 // Mode detection keywords
 const ONESHOT_KEYWORDS = ['fix typo', 'update version', 'rename', 'bump', 'typo', 'version bump'];
 const ITERATIVE_KEYWORDS = ['add', 'implement', 'refactor', 'debug', 'investigate', 'build', 'create', 'feature'];
+
+// === Error codes ===
+const ERR_TASK_NOT_FOUND = 'ERR_TASK_NOT_FOUND';
+const ERR_CLAIM_FAILED = 'ERR_CLAIM_FAILED';
+const ERR_CLAUDE_TIMEOUT = 'ERR_CLAUDE_TIMEOUT';
+const ERR_GIT_FAILED = 'ERR_GIT_FAILED';
+const ERR_PR_FAILED = 'ERR_PR_FAILED';
+const ERR_UNKNOWN = 'ERR_UNKNOWN';
+const KNOWN_ERROR_CODES = new Set([ERR_TASK_NOT_FOUND, ERR_CLAIM_FAILED, ERR_CLAUDE_TIMEOUT, ERR_GIT_FAILED, ERR_PR_FAILED, ERR_UNKNOWN]);
+
+class ProjectRunnerError extends Error {
+  constructor(message, code) {
+    super(message);
+    this.name = 'ProjectRunnerError';
+    this.code = code;
+  }
+}
 
 let running = true;
 let currentChild = null; // active Claude child process
@@ -176,6 +192,23 @@ function slugify(text) {
     .slice(0, 50);
 }
 
+// Share the plan between the preview and the actual run.
+function selectMode(title, description, project, override) {
+  if (!override) return detectMode(title, description, project);
+  const { mode } = override;
+  const iterations = override.iterations || (mode === 'oneshot' ? 1 : 8);
+  return { mode, iterations: Math.min(iterations, project.max_iterations || 15) };
+}
+
+function runBranch(taskId, title, runNumber) {
+  const suffix = runNumber > 1 ? `-run${runNumber}` : '';
+  return `task/${taskId}-${slugify(title)}${suffix}`;
+}
+
+function initialPrompt(repoPath, title, description, prevContext = '') {
+  return `You are working on the project at ${repoPath}. Execute this task:\n\n${title}\n${description}${prevContext}\n\nMake progress on this task. Do NOT commit, push, or create PRs.`;
+}
+
 // === Git helpers ===
 function git(repoPath, ...args) {
   return execFileSync('git', args, {
@@ -187,8 +220,11 @@ function git(repoPath, ...args) {
 }
 
 function hasChanges(repoPath) {
-  const status = git(repoPath, 'status', '--porcelain');
-  return status.length > 0;
+  try {
+    return git(repoPath, 'status', '--porcelain').length > 0;
+  } catch (err) {
+    throw new ProjectRunnerError(`Git status failed: ${err.message}`, ERR_GIT_FAILED);
+  }
 }
 
 // === Claude Code invocation ===
@@ -212,9 +248,9 @@ function runClaude(prompt, repoPath) {
     child.on('close', (code, signal) => {
       clearTimeout(timer);
       if (signal === 'SIGTERM' || code === 143) {
-        reject(new Error('Claude timed out or was cancelled'));
+        reject(new ProjectRunnerError('Claude timed out or was cancelled', ERR_CLAUDE_TIMEOUT));
       } else if (code !== 0) {
-        reject(new Error(`Claude exited with code ${code}`));
+        reject(new ProjectRunnerError(`Claude exited with code ${code}`, ERR_CLAUDE_TIMEOUT));
       } else {
         resolve(stdout);
       }
@@ -271,9 +307,9 @@ async function processTask(task, project, projectName, runNumber, modeOverride, 
     log('info', 'Created run task', { runTaskId, channel: `${project.channel}:run-${runNumber}` });
     telegram(`\u{1F680} <b>Project Runner</b> started run-${runNumber} for task #${origTaskId} on <b>${projectName}</b>\nTask: ${title}`);
   } catch (err) {
-    log('error', 'Failed to create run task', { origTaskId, error: err.message });
+    log('error', 'Failed to create run task', { origTaskId, code: ERR_UNKNOWN, error: err.message });
     telegram(`\u274C <b>Failed to create run task</b> for #${origTaskId} on <b>${projectName}</b>\n${err.message}`);
-    return { success: false, error: err.message, run_number: runNumber };
+    return { success: false, code: ERR_UNKNOWN, error: err.message, run_number: runNumber };
   }
 
   // 2. Claim the run task
@@ -281,8 +317,9 @@ async function processTask(task, project, projectName, runNumber, modeOverride, 
     claimTask(runTaskId);
     postMessage(runTaskId, `Processing original task #${origTaskId}: ${title}`);
   } catch (err) {
-    log('error', 'Failed to claim run task', { runTaskId, error: err.message });
-    return { success: false, error: err.message, run_number: runNumber };
+    const claimErr = new ProjectRunnerError(`Failed to claim run task: ${err.message}`, ERR_CLAIM_FAILED);
+    log('error', 'Failed to claim run task', { runTaskId, code: claimErr.code, error: claimErr.message });
+    return { success: false, error: claimErr.message, code: ERR_CLAIM_FAILED, run_number: runNumber };
   }
 
   // 3. Lease renewal heartbeat (only on the run task)
@@ -309,24 +346,24 @@ async function processTask(task, project, projectName, runNumber, modeOverride, 
       catch { try { git(repoPath, 'rev-parse', '--verify', 'origin/master'); defaultBranch = 'master'; } catch {} }
     }
 
-    git(repoPath, 'checkout', defaultBranch);
-    git(repoPath, 'pull', '--ff-only');
+    try {
+      git(repoPath, 'checkout', defaultBranch);
+      git(repoPath, 'pull', '--ff-only');
+    } catch (err) {
+      throw new ProjectRunnerError(`Git setup failed: ${err.message}`, ERR_GIT_FAILED);
+    }
 
-    const branchSuffix = runNumber > 1 ? `-run${runNumber}` : '';
-    const branchName = `task/${origTaskId}-${slugify(title)}${branchSuffix}`;
-    git(repoPath, 'checkout', '-b', branchName);
+    const branchName = runBranch(origTaskId, title, runNumber);
+    try {
+      git(repoPath, 'checkout', '-b', branchName);
+    } catch (err) {
+      throw new ProjectRunnerError(`Failed to create branch ${branchName}: ${err.message}`, ERR_GIT_FAILED);
+    }
     log('info', 'Created branch', { branchName });
     postMessage(runTaskId, `Created branch: ${branchName}`);
 
     // 5. Detect mode (or use override)
-    let mode, iterations;
-    if (modeOverride) {
-      mode = modeOverride.mode;
-      iterations = modeOverride.iterations || (mode === 'oneshot' ? 1 : 8);
-      iterations = Math.min(iterations, project.max_iterations || 15);
-    } else {
-      ({ mode, iterations } = detectMode(title, description, project));
-    }
+    const { mode, iterations } = selectMode(title, description, project, modeOverride);
     log('info', 'Mode selected', { mode, iterations, origTaskId, override: !!modeOverride });
     postMessage(runTaskId, `Mode: ${mode}, max iterations: ${iterations}`);
 
@@ -356,7 +393,7 @@ async function processTask(task, project, projectName, runNumber, modeOverride, 
         let prompt;
 
         if (i === 0) {
-          prompt = `You are working on the project at ${repoPath}. Execute this task:\n\n${title}\n${description}${prevContext}\n\nMake progress on this task. Do NOT commit, push, or create PRs.`;
+          prompt = initialPrompt(repoPath, title, description, prevContext);
         } else {
           prompt = `Continue working on the task: ${title}. Review changes so far, run tests if available, fix issues. When the task is fully complete and tests pass, respond with exactly 'TASK_COMPLETE' on its own line. Do NOT commit, push, or create PRs.`;
         }
@@ -391,14 +428,21 @@ async function processTask(task, project, projectName, runNumber, modeOverride, 
     let prUrl = null;
     if (hasChanges(repoPath)) {
       postMessage(runTaskId, 'Committing changes');
-      git(repoPath, 'add', '-A');
-
-      const commitMsg = `task/${origTaskId}: ${title}`;
-      git(repoPath, 'commit', '-m', commitMsg);
+      try {
+        git(repoPath, 'add', '-A');
+        const commitMsg = `task/${origTaskId}: ${title}`;
+        git(repoPath, 'commit', '-m', commitMsg);
+      } catch (err) {
+        throw new ProjectRunnerError(`Git commit failed: ${err.message}`, ERR_GIT_FAILED);
+      }
       log('info', 'Committed changes', { runTaskId, branchName });
 
       postMessage(runTaskId, 'Pushing branch');
-      git(repoPath, 'push', '-u', 'origin', branchName);
+      try {
+        git(repoPath, 'push', '-u', 'origin', branchName);
+      } catch (err) {
+        throw new ProjectRunnerError(`Git push failed: ${err.message}`, ERR_GIT_FAILED);
+      }
       log('info', 'Pushed branch', { runTaskId, branchName });
 
       postMessage(runTaskId, 'Creating pull request');
@@ -418,11 +462,15 @@ async function processTask(task, project, projectName, runNumber, modeOverride, 
         }).trim();
 
         prUrl = prOutput.split('\n').pop().trim();
+        if (!/^https?:\/\/\S+\/pull\/\d+\/?$/.test(prUrl)) {
+          throw new Error('gh returned no pull request URL');
+        }
         log('info', 'PR created', { runTaskId, prUrl });
         postMessage(runTaskId, `PR created: ${prUrl}`);
       } catch (err) {
-        log('error', 'Failed to create PR', { runTaskId, error: err.message, stderr: err.stderr });
-        postMessage(runTaskId, `PR creation failed: ${err.message}`);
+        // Let the shared failure handler fail the copy, never complete it.
+        const detail = err.stderr?.trim() || err.message;
+        throw new ProjectRunnerError(`PR creation failed: ${detail}`, ERR_PR_FAILED);
       }
     } else {
       log('info', 'No changes to commit', { runTaskId });
@@ -454,16 +502,21 @@ async function processTask(task, project, projectName, runNumber, modeOverride, 
     return { success: true, runTaskId, prUrl, branch: branchName, outputs, run_number: runNumber, summary };
 
   } catch (err) {
-    log('error', 'Task processing failed', { runTaskId, error: err.message });
-    postMessage(runTaskId, `Failed: ${err.message}`);
+    const errorCode = KNOWN_ERROR_CODES.has(err.code) ? err.code : ERR_UNKNOWN;
+    log('error', 'Task processing failed', { runTaskId, code: errorCode, error: err.message });
+    postMessage(runTaskId, `Failed [${errorCode}]: ${err.message}`);
 
-    try { failTask(runTaskId, err.message); } catch {}
-    telegram(`\u274C <b>Failed</b> on <b>${projectName}</b> (run-${runNumber})\nTask: ${title} (#${origTaskId})\n${err.message.slice(0, 200)}`);
+    try {
+      failTask(runTaskId, `[${errorCode}] ${err.message}`);
+    } catch (reportError) {
+      log('warn', 'Failed to report run failure to ATS', { runTaskId, code: errorCode, error: reportError.message });
+    }
+    telegram(`\u274C <b>Failed</b> on <b>${projectName}</b> (run-${runNumber})\nTask: ${title} (#${origTaskId})\n[${errorCode}] ${err.message.slice(0, 200)}`);
 
     // Clean up: try to get back to default branch
     try { git(repoPath, 'checkout', '-'); } catch {}
 
-    return { success: false, runTaskId, error: err.message, run_number: runNumber };
+    return { success: false, runTaskId, error: err.message, code: errorCode, run_number: runNumber };
   } finally {
     clearInterval(renewInterval);
   }
@@ -485,7 +538,7 @@ async function runAllAttempts(task, project, projectName, attempts, modeOverride
     results.push(result);
 
     if (!result.success) {
-      log('warn', `Attempt ${attempt} failed`, { origTaskId, error: result.error });
+      log('warn', `Attempt ${attempt} failed`, { origTaskId, code: result.code, error: result.error });
     }
   }
 
@@ -504,10 +557,12 @@ async function runAllAttempts(task, project, projectName, attempts, modeOverride
 }
 
 // === Preflight ===
-function preflight() {
-  for (const check of [{ name: 'ats', bin: ATS_BIN }, { name: 'claude', bin: CLAUDE_BIN }]) {
+function preflight({ skipClaude = false } = {}) {
+  const checks = [{ name: 'ats', bin: ATS_BIN }];
+  if (!skipClaude) checks.push({ name: 'claude', bin: CLAUDE_BIN });
+  for (const check of checks) {
     try {
-      const version = execSync(`'${check.bin}' --version`, {
+      const version = execFileSync(check.bin, ['--version'], {
         encoding: 'utf-8', timeout: 10000, stdio: ['pipe', 'pipe', 'pipe'],
       }).trim();
       log('info', `Preflight passed: ${check.name}`, { bin: check.bin, version });
@@ -742,11 +797,11 @@ function handleWatchEvent(event, projectName, channel, project) {
   try {
     fullTask = getTask(taskId);
   } catch (err) {
-    log('error', 'Failed to fetch task details', { taskId, error: err.message });
+    log('error', 'Failed to fetch task details', { taskId, code: ERR_TASK_NOT_FOUND, error: err.message });
     return;
   }
   if (!fullTask) {
-    log('error', 'Task not found when fetching details', { taskId });
+    log('error', 'Task not found when fetching details', { taskId, code: ERR_TASK_NOT_FOUND });
     return;
   }
 
@@ -766,6 +821,107 @@ function handleWatchEvent(event, projectName, channel, project) {
   });
 }
 
+// === Dry-run preview ===
+function dryRunPreview(task, project, projectName, attempts, modeOverride) {
+  const origTaskId = task.id || task.uuid;
+  const title = task.title || 'Untitled';
+  const description = task.description || '';
+
+  const { mode, iterations } = selectMode(title, description, project, modeOverride);
+  const branchName = runBranch(origTaskId, title, 1);
+  const prompt = initialPrompt(project.repo, title, description);
+
+  const separator = '─'.repeat(60);
+
+  console.log(`\n${separator}`);
+  console.log('  DRY RUN — read-only preview');
+  console.log(separator);
+  console.log(`  Project:      ${projectName}`);
+  console.log(`  Channel:      ${project.channel}`);
+  console.log(`  Repo:         ${project.repo}`);
+  console.log(`  GitHub:       ${project.github}`);
+  console.log(`  Task ID:      ${origTaskId}`);
+  console.log(`  Title:        ${title}`);
+  console.log(`  Mode:         ${mode}${modeOverride ? ' (override)' : ' (auto-detected)'}`);
+  console.log(`  Iterations:   ${iterations}`);
+  console.log(`  Attempts:     ${attempts}`);
+  console.log(`  Branch:       ${branchName}`);
+  if (attempts > 1) {
+    console.log(`  Run branches: ${branchName}, ${runBranch(origTaskId, title, 2)}`);
+    if (attempts > 2) console.log(`                ... through ${runBranch(origTaskId, title, attempts)}`);
+  }
+  console.log(separator);
+  console.log(`  Claude prompt preview (first 500 chars):`);
+  console.log();
+  console.log(`  ${prompt.slice(0, 500).split('\n').join('\n  ')}`);
+  if (prompt.length > 500) console.log(`  ... (${prompt.length - 500} more chars)`);
+  console.log(`\n${separator}`);
+  console.log(`  Would create: ATS run task on channel "${project.channel}:run-1"`);
+  console.log(`  Would run:    Claude Code (${mode}, up to ${iterations} iteration${iterations > 1 ? 's' : ''})`);
+  console.log(`  If changed:   PR on ${project.github} from ${branchName}`);
+  console.log(separator + '\n');
+}
+
+// === Status command ===
+function countPendingTasks(channel) {
+  const limit = 50;
+  const ids = new Set();
+  for (let offset = 0; ; offset += limit) {
+    const raw = ats('list', '--channel', channel, '--status', 'pending',
+      '--limit', String(limit), '--offset', String(offset), '-f', 'json').trim();
+
+    // ATS prints a plain message for an empty page, and a summary after JSON.
+    if (raw === 'No tasks found.' || raw === 'No pending tasks. Use --all to see all tasks.') return ids.size;
+    const tasks = JSON.parse(raw.replace(/\s+\d+ task\(s\) found$/, ''));
+    if (!Array.isArray(tasks) || tasks.length > limit) throw new Error('Invalid ATS task page');
+    for (const task of tasks) {
+      const id = task?.id ?? task?.uuid;
+      // A repeated page can mean the server ignored the requested offset.
+      if (id == null || ids.has(String(id))) throw new Error('Missing or repeated ATS task ID');
+      ids.add(String(id));
+    }
+    if (tasks.length < limit) return ids.size;
+  }
+}
+
+function statusCommand() {
+  const projects = Object.entries(PROJECTS);
+
+  if (projects.length === 0) {
+    console.log('No projects configured.');
+    return;
+  }
+
+  const rows = [['Project', 'Channel', 'Repo Path', 'GitHub', 'Pending']];
+  let hasErrors = false;
+  for (const [name, proj] of projects) {
+    let pendingCount;
+    try {
+      pendingCount = String(countPendingTasks(proj.channel));
+    } catch (err) {
+      log('warn', 'Failed to query pending tasks', { project: name, channel: proj.channel, error: err.message });
+      pendingCount = 'ERR';
+      hasErrors = true;
+    }
+
+    rows.push([name, proj.channel, proj.repo, proj.github, pendingCount].map(String));
+  }
+
+  // Keep long project names and repository paths distinguishable.
+  const widths = rows[0].map((_, i) => Math.max(...rows.map(row => row[i].length)));
+  console.log(`\nats-project-runner v${VERSION} — Project Status\n`);
+  for (const [index, row] of rows.entries()) {
+    const line = row.map((value, i) => value.padEnd(widths[i])).join('  ');
+    console.log('  ' + line.trimEnd());
+    if (!index) console.log('  ' + '─'.repeat(line.length));
+  }
+  console.log();
+  if (hasErrors) {
+    console.error('Warning: one or more channels could not be queried (see ERR above).');
+    process.exitCode = 1;
+  }
+}
+
 // === CLI ===
 function usage() {
   console.error(`Usage:
@@ -774,7 +930,9 @@ function usage() {
   node index.js run <task-id> --mode oneshot       Force one-shot mode
   node index.js run <task-id> --mode iterative     Force iterative mode
   node index.js run <task-id> --iterations 12      Set max iterations (implies iterative)
+  node index.js run <task-id> --dry-run            Preview what would happen without executing
   node index.js watch                              Watch all configured channels for new tasks
+  node index.js status                             Show all projects and pending task counts
 `);
   process.exit(1);
 }
@@ -787,6 +945,11 @@ async function main() {
 
   if (command === 'watch') {
     await watchMode();
+    return;
+  }
+
+  if (command === 'status') {
+    statusCommand();
     return;
   }
 
@@ -810,9 +973,12 @@ async function main() {
       attempts: { type: 'string', short: 'a' },
       mode: { type: 'string', short: 'm' },
       iterations: { type: 'string', short: 'i' },
+      'dry-run': { type: 'boolean' },
     },
     strict: false,
   });
+
+  const dryRun = values['dry-run'] || false;
 
   if (values.attempts) {
     attempts = parseInt(values.attempts, 10);
@@ -843,18 +1009,18 @@ async function main() {
     projects: Object.keys(PROJECTS),
   });
 
-  preflight();
+  preflight({ skipClaude: dryRun });
 
   // Fetch the original task (read-only)
   let task;
   try {
     task = getTask(taskId);
   } catch (err) {
-    log('error', 'Failed to fetch task', { taskId, error: err.message });
+    log('error', 'Failed to fetch task', { taskId, code: ERR_TASK_NOT_FOUND, error: err.message });
     process.exit(1);
   }
   if (!task) {
-    log('error', 'Task not found', { taskId });
+    log('error', 'Task not found', { taskId, code: ERR_TASK_NOT_FOUND });
     process.exit(1);
   }
 
@@ -869,6 +1035,11 @@ async function main() {
 
   const { name: projectName, project } = match;
   log('info', 'Matched project', { projectName, repo: project.repo, github: project.github });
+
+  if (dryRun) {
+    dryRunPreview(task, project, projectName, attempts, modeOverride);
+    return;
+  }
 
   // Run all attempts
   const results = await runAllAttempts(task, project, projectName, attempts, modeOverride);
